@@ -138,9 +138,11 @@ fn process_exists(pid: i64) -> bool {
 }
 #[cfg(windows)]
 fn process_exists(pid: i64) -> bool {
-    // like restic (os.FindProcess): is a process with this PID running? The crate forbids
-    // unsafe code, so the system's own tasklist answers. If it cannot answer, the process
-    // counts as running: the cautious side, a lock then stays until it is 30 minutes old.
+    // Is a process with this PID running? restic asks OpenProcess (os.FindProcess); this crate
+    // forbids unsafe code, so the system's own tasklist answers. tasklist also lists processes
+    // OpenProcess may not open (another user's), so such a lock stays where restic removes it.
+    // If tasklist cannot answer, the process counts as running: the cautious side, the lock then
+    // stays until it is 30 minutes old.
     let Ok(pid) = u32::try_from(pid) else {
         return true;
     };
@@ -157,11 +159,18 @@ fn process_exists(pid: i64) -> bool {
     if !out.status.success() {
         return true;
     }
-    // one CSV row per process: "image","PID",...; no row (only a message) when there is none
-    let quoted = format!("\"{pid}\"");
-    String::from_utf8_lossy(&out.stdout)
+    tasklist_lists(&String::from_utf8_lossy(&out.stdout), pid)
+}
+
+/// One CSV row per process: `"image","PID",...`; only a message when there is none.
+/// Every field is quoted and a Windows file name cannot hold `"`, so `","` separates
+/// the fields exactly, also when the image name or the memory column holds a comma.
+#[cfg(windows)]
+fn tasklist_lists(stdout: &str, pid: u32) -> bool {
+    let pid = pid.to_string();
+    stdout
         .lines()
-        .any(|line| line.split(',').nth(1) == Some(quoted.as_str()))
+        .any(|line| line.starts_with('"') && line.split("\",\"").nth(1) == Some(pid.as_str()))
 }
 #[cfg(not(any(unix, windows)))]
 const fn process_exists(_pid: i64) -> bool {
@@ -639,6 +648,17 @@ mod tests {
         }
         lock.hostname = format!("{}-elsewhere", lock.hostname);
         assert!(!lock.is_stale_here(Timestamp::now()), "a young lock of another host stays");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tasklist_rows_are_split_on_quoted_fields() {
+        // a comma in the image name or in the memory column does not move the PID column
+        let out = "\"My App, v2.exe\",\"1234\",\"Console\",\"1\",\"1,234 K\"\r\n";
+        assert!(tasklist_lists(out, 1234));
+        assert!(!tasklist_lists(out, 123));
+        assert!(!tasklist_lists("\"x.exe\",\"12\",\"Console\",\"1\",\"1,234 K\"", 234));
+        assert!(!tasklist_lists("INFO: No tasks are running which match the specified criteria.\r\n", 1234));
     }
 
     #[test]
