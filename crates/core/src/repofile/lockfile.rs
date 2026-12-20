@@ -115,8 +115,8 @@ fn is_zero(v: &u32) -> bool {
 
 impl LockFile {
     /// Returns true if `restic unlock` would remove this lock at time `now`: older than 30
-    /// minutes, or created on this host by a process which no longer exists. The process
-    /// check is done on Unix only; on Windows only the age counts, which is more cautious.
+    /// minutes, or created on this host by a process which no longer exists (Unix and
+    /// Windows; elsewhere only the age counts, which is more cautious).
     #[must_use]
     pub fn is_stale_here(&self, now: Timestamp) -> bool {
         if self.is_stale(now) {
@@ -136,7 +136,34 @@ fn process_exists(pid: i64) -> bool {
     // like restic: signal 0 checks for the process; EPERM means it exists
     !matches!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH))
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn process_exists(pid: i64) -> bool {
+    // like restic (os.FindProcess): is a process with this PID running? The crate forbids
+    // unsafe code, so the system's own tasklist answers. If it cannot answer, the process
+    // counts as running: the cautious side, a lock then stays until it is 30 minutes old.
+    let Ok(pid) = u32::try_from(pid) else {
+        return true;
+    };
+    let tasklist = std::env::var_os("SystemRoot").map_or_else(
+        || std::path::PathBuf::from(r"C:\Windows\System32\tasklist.exe"),
+        |root| std::path::PathBuf::from(root).join(r"System32\tasklist.exe"),
+    );
+    let Ok(out) = std::process::Command::new(tasklist)
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    // one CSV row per process: "image","PID",...; no row (only a message) when there is none
+    let quoted = format!("\"{pid}\"");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.split(',').nth(1) == Some(quoted.as_str()))
+}
+#[cfg(not(any(unix, windows)))]
 const fn process_exists(_pid: i64) -> bool {
     true
 }
@@ -593,6 +620,25 @@ mod tests {
         let t: Timestamp = "2026-11-12T17:31:11Z".parse().unwrap();
         assert!(!lock.is_stale(t + SignedDuration::from_mins(29)));
         assert!(lock.is_stale(t + SignedDuration::from_mins(31)));
+    }
+
+    #[test]
+    fn a_young_lock_of_a_dead_process_on_this_host_is_stale() {
+        // restic `unlock`: same host and the process is gone. Our own process is alive; a
+        // child that has exited (its handle still held, on Windows) is gone.
+        let mut lock = LockFile::new_for_this_process(false);
+        assert!(!lock.is_stale_here(Timestamp::now()), "our own process runs");
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) { &["/c", "exit"][..] } else { &[][..] })
+            .spawn()
+            .unwrap();
+        lock.pid = i64::from(child.id());
+        _ = child.wait().unwrap();
+        if cfg!(any(unix, windows)) {
+            assert!(lock.is_stale_here(Timestamp::now()), "the child has exited");
+        }
+        lock.hostname = format!("{}-elsewhere", lock.hostname);
+        assert!(!lock.is_stale_here(Timestamp::now()), "a young lock of another host stays");
     }
 
     #[test]
