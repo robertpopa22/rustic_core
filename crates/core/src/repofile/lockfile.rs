@@ -141,8 +141,9 @@ fn process_exists(pid: i64) -> bool {
     // Is a process with this PID running? restic asks OpenProcess (os.FindProcess); this crate
     // forbids unsafe code, so the system's own tasklist answers. tasklist also lists processes
     // OpenProcess may not open (another user's), so such a lock stays where restic removes it.
-    // If tasklist cannot answer, the process counts as running: the cautious side, the lock then
-    // stays until it is 30 minutes old.
+    // If tasklist cannot answer, or its answer does not list this very process (so it was not
+    // read in full), the process counts as running: the cautious side, the lock then stays
+    // until it is 30 minutes old.
     let Ok(pid) = u32::try_from(pid) else {
         return true;
     };
@@ -151,7 +152,7 @@ fn process_exists(pid: i64) -> bool {
         |root| std::path::PathBuf::from(root).join(r"System32\tasklist.exe"),
     );
     let Ok(out) = std::process::Command::new(tasklist)
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .args(["/NH", "/FO", "CSV"])
         .output()
     else {
         return true;
@@ -159,7 +160,8 @@ fn process_exists(pid: i64) -> bool {
     if !out.status.success() {
         return true;
     }
-    tasklist_lists(&String::from_utf8_lossy(&out.stdout), pid)
+    let out = String::from_utf8_lossy(&out.stdout);
+    !tasklist_lists(&out, std::process::id()) || tasklist_lists(&out, pid)
 }
 
 /// One CSV row per process: `"image","PID",...`; only a message when there is none.
@@ -659,6 +661,7 @@ mod tests {
         assert!(!tasklist_lists(out, 123));
         assert!(!tasklist_lists("\"x.exe\",\"12\",\"Console\",\"1\",\"1,234 K\"", 234));
         assert!(!tasklist_lists("INFO: No tasks are running which match the specified criteria.\r\n", 1234));
+        assert!(!tasklist_lists("", 1234));
     }
 
     #[test]
