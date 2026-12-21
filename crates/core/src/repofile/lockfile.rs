@@ -108,7 +108,6 @@ const fn current_gid() -> u32 {
     0
 }
 
-
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
@@ -378,13 +377,15 @@ impl Held {
     }
 
     fn try_remove(&self, state: &mut State) {
-        state.to_remove.retain(|id| match self.be.remove(FileType::Lock, id, false) {
-            Ok(()) => false,
-            Err(err) => {
-                warn!("could not remove old lock {id}: {err}");
-                true
-            }
-        });
+        state
+            .to_remove
+            .retain(|id| match self.be.remove(FileType::Lock, id, false) {
+                Ok(()) => false,
+                Err(err) => {
+                    warn!("could not remove old lock {id}: {err}");
+                    true
+                }
+            });
     }
 
     /// Create a lock and check for conflicting locks, like restic: check, create, wait,
@@ -405,7 +406,14 @@ impl Held {
             }
             return Err(err);
         }
-        debug!("created {} lock {id}", if exclusive { "exclusive" } else { "non-exclusive" });
+        debug!(
+            "created {} lock {id}",
+            if exclusive {
+                "exclusive"
+            } else {
+                "non-exclusive"
+            }
+        );
         state.locks.push((id, lock));
         Ok(())
     }
@@ -474,11 +482,7 @@ impl Held {
     fn since_refresh(&self) -> Duration {
         self.state
             .lock()
-            .map(|s| {
-                Timestamp::now()
-                    .duration_since(s.refreshed)
-                    .unsigned_abs()
-            })
+            .map(|s| Timestamp::now().duration_since(s.refreshed).unsigned_abs())
             .unwrap_or(Duration::MAX)
     }
 }
@@ -638,9 +642,16 @@ mod tests {
         // restic `unlock`: same host and the process is gone. Our own process is alive; a
         // child that has exited (its handle still held, on Windows) is gone.
         let mut lock = LockFile::new_for_this_process(false);
-        assert!(!lock.is_stale_here(Timestamp::now()), "our own process runs");
+        assert!(
+            !lock.is_stale_here(Timestamp::now()),
+            "our own process runs"
+        );
         let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
-            .args(if cfg!(windows) { &["/c", "exit"][..] } else { &[][..] })
+            .args(if cfg!(windows) {
+                &["/c", "exit"][..]
+            } else {
+                &[][..]
+            })
             .spawn()
             .unwrap();
         lock.pid = i64::from(child.id());
@@ -649,7 +660,10 @@ mod tests {
             assert!(lock.is_stale_here(Timestamp::now()), "the child has exited");
         }
         lock.hostname = format!("{}-elsewhere", lock.hostname);
-        assert!(!lock.is_stale_here(Timestamp::now()), "a young lock of another host stays");
+        assert!(
+            !lock.is_stale_here(Timestamp::now()),
+            "a young lock of another host stays"
+        );
     }
 
     #[cfg(windows)]
@@ -659,8 +673,14 @@ mod tests {
         let out = "\"My App, v2.exe\",\"1234\",\"Console\",\"1\",\"1,234 K\"\r\n";
         assert!(tasklist_lists(out, 1234));
         assert!(!tasklist_lists(out, 123));
-        assert!(!tasklist_lists("\"x.exe\",\"12\",\"Console\",\"1\",\"1,234 K\"", 234));
-        assert!(!tasklist_lists("INFO: No tasks are running which match the specified criteria.\r\n", 1234));
+        assert!(!tasklist_lists(
+            "\"x.exe\",\"12\",\"Console\",\"1\",\"1,234 K\"",
+            234
+        ));
+        assert!(!tasklist_lists(
+            "INFO: No tasks are running which match the specified criteria.\r\n",
+            1234
+        ));
         assert!(!tasklist_lists("", 1234));
     }
 
@@ -682,7 +702,10 @@ mod tests {
         assert!(!json.contains("uid") && !json.contains("gid"));
         assert!(lock.time.ends_with('Z'));
         assert!(!lock.is_stale(Timestamp::now()));
-        assert!(!lock.is_stale_here(Timestamp::now()), "our own process exists");
+        assert!(
+            !lock.is_stale_here(Timestamp::now()),
+            "our own process exists"
+        );
         assert_eq!(lock.pid, i64::from(std::process::id()));
     }
 

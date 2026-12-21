@@ -1,7 +1,7 @@
 use std::{borrow::Cow, ops::Deref, str::FromStr};
 
 use jiff::{
-    Timestamp, Zoned,
+    Timestamp, ZonedDateTime,
     civil::Time,
     fmt::temporal::{DateTimePrinter, Pieces},
     tz::TimeZone,
@@ -70,8 +70,8 @@ impl RusticTime {
         s: &str,
         default_time: Time,
         default_zone: TimeZone,
-    ) -> Result<Zoned, jiff::Error> {
-        if let Ok(zoned) = Zoned::from_str(s) {
+    ) -> Result<ZonedDateTime, jiff::Error> {
+        if let Ok(zoned) = ZonedDateTime::from_str(s) {
             return Ok(zoned);
         }
         let pieces = Pieces::parse(&s)?;
@@ -82,7 +82,7 @@ impl RusticTime {
                 .to_numeric_offset()
                 .map_or_else(|| default_zone, TimeZone::fixed)
         });
-        dt.to_zoned(zone)
+        dt.to_zoned_datetime(zone)
     }
 
     /// Best-effort parsing of a string into a `Zoned`.
@@ -90,7 +90,7 @@ impl RusticTime {
     /// Uses 00:00 if no time is given and the system timezone if no zone is given.
     ///
     /// # Errors
-    pub fn parse_system(s: &str) -> Result<Zoned, jiff::Error> {
+    pub fn parse_system(s: &str) -> Result<ZonedDateTime, jiff::Error> {
         Self::parse(s, Time::MIN, TimeZone::system())
     }
 
@@ -99,19 +99,19 @@ impl RusticTime {
     /// Uses 00:00 if no time is given and UTC if no zone is given.
     ///
     /// # Errors
-    pub fn parse_utc(s: &str) -> Result<Zoned, jiff::Error> {
+    pub fn parse_utc(s: &str) -> Result<ZonedDateTime, jiff::Error> {
         Self::parse(s, Time::MIN, TimeZone::UTC)
     }
 
     /// Display a `Zoned` in a restic-compatible way, i.e. with offset, but without timezone
     #[must_use]
-    pub fn to_string(source: &Zoned) -> String {
+    pub fn to_string(source: &ZonedDateTime) -> String {
         DateTimePrinter::new().timestamp_with_offset_to_string(&source.timestamp(), source.offset())
     }
 }
 
-impl SerializeAs<Zoned> for RusticTime {
-    fn serialize_as<S>(source: &Zoned, serializer: S) -> Result<S::Ok, S::Error>
+impl SerializeAs<ZonedDateTime> for RusticTime {
+    fn serialize_as<S>(source: &ZonedDateTime, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
@@ -119,8 +119,8 @@ impl SerializeAs<Zoned> for RusticTime {
     }
 }
 
-impl<'de> DeserializeAs<'de, Zoned> for RusticTime {
-    fn deserialize_as<D>(deserializer: D) -> Result<Zoned, D::Error>
+impl<'de> DeserializeAs<'de, ZonedDateTime> for RusticTime {
+    fn deserialize_as<D>(deserializer: D) -> Result<ZonedDateTime, D::Error>
     where
         D: Deserializer<'de>,
     {

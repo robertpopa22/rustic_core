@@ -13,7 +13,7 @@ use derive_more::Add;
 use derive_setters::Setters;
 use enumset::{EnumSet, EnumSetType};
 use itertools::Itertools;
-use jiff::{Span, Timestamp, Zoned};
+use jiff::{Span, Timestamp, ZonedDateTime};
 use log::info;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,8 @@ use crate::{
 };
 
 pub(super) mod constants {
-    /// Minimum size of an index file to be considered for pruning
+    /// Index files with fewer blobs than this are rebuilt (merged) during prune.
+    /// Must stay below the indexer's blob limit per index file, else every rebuilt file is "too small" again.
     pub(super) const MIN_INDEX_LEN: usize = 10_000;
 }
 
@@ -368,7 +369,7 @@ struct PruneIndex {
     id: IndexId,
     /// Whether the index file was modified
     modified: bool,
-    // The number of packs in the index file
+    // The number of blobs in the index file
     len: usize,
 }
 
@@ -538,7 +539,7 @@ enum RepackReason {
 #[derive(Debug)]
 pub struct PrunePlan {
     /// The time the plan was created
-    time: Zoned,
+    time: ZonedDateTime,
     /// The ids of the blobs which are used
     used_ids: BTreeMap<BlobId, u8>,
     /// The ids of the existing packs
@@ -576,12 +577,11 @@ impl PrunePlan {
             .into_iter()
             .enumerate()
             .map(|(index_num, (id, index))| {
-                let len = index.len();
-                index_packs.extend(
-                    index
-                        .all_packs()
-                        .map(|p| PrunePack::from_index_pack(p, index_num)),
-                );
+                let mut len = 0;
+                index_packs.extend(index.all_packs().map(|p| {
+                    len += p.blobs.len();
+                    PrunePack::from_index_pack(p, index_num)
+                }));
 
                 PruneIndex {
                     id,
@@ -591,14 +591,22 @@ impl PrunePlan {
             })
             .collect();
 
-        // sort packs first by id and second by earliest timestamp - so we are cautious not to take a "state" which may not have gotten fully processed.
-        index_packs.sort_unstable_by(|a, b| a.id.cmp(&b.id).then(a.time.cmp(&b.time)));
+        // sort packs first by id, second by state and third by earliest timestamp.
+        // Note: States are ordered to-recover -> none -> to-delete
+        // By this ordering we are cautious not to take a "state" which may lead  to data-loss with a parallel backup:
+        // - if we have to-recover together with other states, keep this. It is more safe as none because we could accidentally recover too early.
+        // - if we have to-delete and none, the backup may use the data, so we have to ignore the to-delete (which may potentially deleted)
+        index_packs.sort_unstable_by(|a, b| {
+            a.id.cmp(&b.id)
+                .then(a.mark.cmp(&b.mark))
+                .then(a.time.cmp(&b.time))
+        });
 
         // Deduplicate by pack id (keeping only the earliest timestamp for duplicates); potentially correcting len and modified flag of the corresponding index_file
         index_packs.dedup_by(|x, p| {
             if x.id == p.id {
                 index_files[x.index_num].modified = true;
-                index_files[x.index_num].len -= 1;
+                index_files[x.index_num].len -= x.blobs.len();
                 true
             } else {
                 false
@@ -606,7 +614,7 @@ impl PrunePlan {
         });
 
         Self {
-            time: Zoned::now(),
+            time: ZonedDateTime::now(),
             used_ids,
             existing_packs,
             repack_candidates: Vec::new(),
@@ -744,7 +752,7 @@ impl PrunePlan {
         // take out index files as we will process it - will be re-inserted at the end
         let mut index_packs = std::mem::take(&mut self.index_packs);
 
-        // sort packs such that marked packs come first
+        // sort packs such that delete-marked packs come first
         index_packs.sort_unstable_by_key(|pack| Reverse(pack.mark));
 
         // We first process all marked packs then the unmarked ones:
@@ -1023,15 +1031,17 @@ impl PrunePlan {
         }
 
         // also process index files which are too small (i.e. rebuild them) - but don't do this if we have only a single too-small index file
-        let mut any_must_modify = false;
-        for index in &mut self.index_files {
-            any_must_modify |= index.modified;
-            index.modified |= index.len < constants::MIN_INDEX_LEN;
-        }
-        if !any_must_modify && self.index_files.len() == 1 {
-            // only one index file to process but only because it is too small => we do nothing here
-            self.index_files.clear();
-            self.index_packs.clear();
+        // and nothing else to modify: rebuilding it alone would just write the same small index file again.
+        let any_must_modify = self.index_files.iter().any(|index| index.modified);
+        let too_small = self
+            .index_files
+            .iter()
+            .filter(|index| index.len < constants::MIN_INDEX_LEN)
+            .count();
+        if any_must_modify || too_small > 1 {
+            for index in &mut self.index_files {
+                index.modified |= index.len < constants::MIN_INDEX_LEN;
+            }
         }
 
         // only keep packs for index_files which will be modified
@@ -1104,13 +1114,7 @@ pub(crate) fn prune_repository<S: Open>(
             be.delete_list(true, existing_packs.iter(), p)?;
         } else {
             let p = repo.progress_counter("marking unneeded unindexed pack files for deletion...");
-            p.set_length(
-                prune_plan
-                    .existing_packs
-                    .len()
-                    .try_into()
-                    .unwrap_or_default(),
-            );
+            p.set_length(prune_plan.existing_packs.len());
             for (id, size) in prune_plan.existing_packs {
                 let pack = IndexPack {
                     id,
@@ -1127,6 +1131,7 @@ pub(crate) fn prune_repository<S: Open>(
     }
 
     if prune_plan.index_files.is_empty() {
+        indexer.finalize()?;
         info!("nothing to do!");
         return Ok(());
     }
@@ -1161,7 +1166,7 @@ pub(crate) fn prune_repository<S: Open>(
 
     // process packs and write new index files
     let p = repo.progress_counter("rebuilding index...");
-    p.set_length(u64::try_from(prune_plan.index_files.len()).unwrap_or_default());
+    p.set_length(prune_plan.index_files.len());
     for mut pack in prune_plan.index_packs {
         // for instant_delete we choose according ToDos
         let pack_to_do = pack.todo_with_instant_delete(opts.instant_delete);
@@ -1520,6 +1525,13 @@ mod tests {
     use super::*;
     use crate::backend::node::Node;
     use crate::blob::tree::TreeId;
+
+    #[test]
+    fn ensure_mark_ordering() {
+        // test to ensure ordering is correct, this is crucial for a safe prune which running parallel to backups/other prunes!
+        assert!(IndexMarkType::Recover < IndexMarkType::None);
+        assert!(IndexMarkType::None < IndexMarkType::Delete);
+    }
 
     #[test]
     fn test_collect_used_node_blobs_dir_without_subtree_does_not_panic() {

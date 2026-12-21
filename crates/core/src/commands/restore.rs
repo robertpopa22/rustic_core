@@ -6,7 +6,12 @@ use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-use std::{cmp::Ordering, collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::Mutex};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use itertools::Itertools;
 use rayon::ThreadPoolBuilder;
@@ -16,7 +21,7 @@ use crate::{
     backend::{
         FileType, ReadBackend,
         decrypt::DecryptReadBackend,
-        local_destination::LocalDestination,
+        local_destination::{LocalDestination, LocalDestinationErrorKind},
         node::{Node, NodeType},
     },
     blob::{BlobLocation, BlobLocations},
@@ -66,7 +71,10 @@ pub struct RestoreOptions {
 
     /// What to do with files which already exist in the destination, like restic`s
     /// `--overwrite`. Default: `if-changed` (`always` with `--verify-existing`).
-    #[cfg_attr(feature = "clap", clap(long, value_name = "MODE"))]
+    #[cfg_attr(
+        feature = "clap",
+        clap(long, value_name = "MODE", conflicts_with = "verify_existing")
+    )]
     pub overwrite: Option<OverwriteMode>,
 
     /// Verify the content of the restored files after the restore, like restic`s `--verify`
@@ -77,6 +85,7 @@ pub struct RestoreOptions {
 /// What to do with files which already exist in the destination (restic `--overwrite`)
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "kebab-case")]
 pub enum OverwriteMode {
     /// Read existing files and restore only what differs; metadata is always restored
     Always,
@@ -102,9 +111,13 @@ impl RestoreOptions {
 
 #[derive(Serialize, Default, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+/// How a restore writes runs of zeros
 pub enum SparseRestore {
     #[default]
+    /// Every blob is written
     No,
+    /// A blob that is all zeros is left as a hole in a file the restore creates, and written
+    /// to a file that already existed at its path
     ByContent,
 }
 
@@ -168,6 +181,12 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     dest: &LocalDestination,
 ) -> RusticResult<()> {
     repo.warm_up_wait(file_infos.to_packs().into_iter())?;
+    // A hole reads as zeros only in a file this restore created; an existing file's old bytes
+    // would stay where the blob has zeros, so they are written there, as restic does.
+    let holes: Option<Vec<bool>> = match opts.sparse.unwrap_or_default() {
+        SparseRestore::ByContent => Some(file_infos.existed.iter().map(|e| !e).collect()),
+        SparseRestore::No => None,
+    };
     restore_contents(
         repo,
         dest,
@@ -175,7 +194,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         file_infos.file_lengths,
         file_infos.r,
         file_infos.restore_size,
-        opts.sparse.unwrap_or_default(),
+        holes.as_deref(),
     )?;
 
     let p = repo.progress_spinner("setting metadata...");
@@ -289,7 +308,28 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
             Ok(next_entry(walker))
         };
 
-    let mut process_node = |path: &PathBuf, node: &Node, exists: bool| -> RusticResult<_> {
+    let mut process_node = |path: &PathBuf,
+                            node: &Node,
+                            exists: bool,
+                            preserve: bool|
+     -> RusticResult<_> {
+        if preserve {
+            if node.is_dir() {
+                stats.dirs.skipped += 1;
+            } else {
+                stats.files.skipped += 1;
+            }
+            debug!("keeping existing destination entry: {}", path.display());
+            _ = restore_infos.skipped.insert(path.clone());
+            return Ok(());
+        }
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| restore_infos.skipped.contains(ancestor))
+        {
+            return Ok(());
+        }
         match node.node_type {
             NodeType::Dir => {
                 if exists {
@@ -320,12 +360,6 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         }
                         std::collections::btree_map::Entry::Occupied(_) => return Ok(()), // this is a hardlink to an existing candidate, will be processed later while setting metadata
                     }
-                }
-                if exists && keep_existing(dest, path, node, opts.overwrite_mode()) {
-                    stats.files.skipped += 1;
-                    debug!("keeping existing file: {}", path.display());
-                    _ = restore_infos.skipped.insert(path.clone());
-                    return Ok(());
                 }
                 // collect blobs needed for restoring
                 let verify_existing = opts.overwrite_mode() == OverwriteMode::Always;
@@ -390,8 +424,14 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         next_dst = process_existing(&mut walker, destination)?;
                     }
                     Ordering::Equal => {
-                        // process existing node
-                        if (node.is_dir() && !destination.file_type().is_dir())
+                        let preserve = !(node.is_dir() && destination.file_type().is_dir())
+                            && keep_existing(dest, path, node, opts.overwrite_mode());
+                        if preserve {
+                            if destination.file_type().is_dir() {
+                                walker.skip_current_dir();
+                            }
+                            next_dst = next_entry(&mut walker);
+                        } else if (node.is_dir() && !destination.file_type().is_dir())
                             || (node.is_file() && !destination.file_type().is_file())
                             || node.is_special()
                         {
@@ -400,17 +440,17 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         } else {
                             next_dst = next_entry(&mut walker);
                         }
-                        process_node(path, node, true)?;
+                        process_node(path, node, true, preserve)?;
                         next_node = node_streamer.next().transpose()?;
                     }
                     Ordering::Greater => {
-                        process_node(path, node, false)?;
+                        process_node(path, node, false, false)?;
                         next_node = node_streamer.next().transpose()?;
                     }
                 }
             }
             (None, Some((path, node))) => {
-                process_node(path, node, false)?;
+                process_node(path, node, false, false)?;
                 next_node = node_streamer.next().transpose()?;
             }
         }
@@ -446,7 +486,7 @@ fn restore_metadata(
 ) -> RusticResult<()> {
     let mut dir_stack = Vec::new();
     while let Some((path, node)) = node_streamer.next().transpose()? {
-        if skipped.contains(&path) {
+        if path.ancestors().any(|entry| skipped.contains(entry)) {
             continue;
         }
         // Create hardlink directly, if this is one.
@@ -534,14 +574,36 @@ pub(crate) fn verify_restore<S: IndexedFull>(
     let mut verified = 0;
     let mut errors = Vec::new();
     while let Some((path, node)) = node_streamer.next().transpose()? {
-        if !node.is_file() || skipped.contains(&path) {
+        if !node.is_file() || path.ancestors().any(|entry| skipped.contains(entry)) {
             continue;
         }
         let full = dest.path(&path).map_err(|err| {
             RusticError::with_source(ErrorKind::InputOutput, "Invalid path `{path}`.", err)
                 .attach_context("path", path.display().to_string())
         })?;
-        let ok = match std::fs::File::open(&full) {
+        let ok = match std::fs::symlink_metadata(&full).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(std::io::Error::other("expected a regular file"));
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let file = options.open(&full)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("expected an open regular file"));
+            }
+            Ok(file)
+        }) {
             Err(err) => {
                 errors.push(format!("{}: {err}", path.display()));
                 continue;
@@ -549,18 +611,24 @@ pub(crate) fn verify_restore<S: IndexedFull>(
             Ok(mut file) => {
                 let size_ok = file.metadata().is_ok_and(|m| m.len() == node.meta.size);
                 size_ok
-                    && node.content.iter().flatten().all(|id| {
-                        repo.get_index_entry(id).is_ok_and(|ie| {
-                            id.blob_matches_reader(ie.location.data_length().into(), &mut file)
-                        })
-                    })
+                    && node.content.iter().flatten().try_fold(0_u64, |total, id| {
+                        let entry = repo.get_index_entry(id).ok()?;
+                        let length = entry.location.data_length();
+                        if !id.blob_matches_reader(length.into(), &mut file) {
+                            return None;
+                        }
+                        total.checked_add(u64::from(length))
+                    }) == Some(node.meta.size)
             }
         };
         if ok {
             verified += 1;
             p.inc(1);
         } else {
-            errors.push(format!("{}: content differs from the snapshot", path.display()));
+            errors.push(format!(
+                "{}: content differs from the snapshot",
+                path.display()
+            ));
         }
     }
     p.finish();
@@ -685,7 +753,7 @@ fn restore_contents<S: Open>(
     file_lengths: Vec<u64>,
     restore_info: RestoreInfo,
     restore_size: u64,
-    sparse: SparseRestore,
+    holes: Option<&[bool]>,
 ) -> RusticResult<()> {
     let be = repo.dbe();
 
@@ -747,6 +815,16 @@ fn restore_contents<S: Open>(
             .attach_context("num_threads", threads.to_string())
         })?;
 
+    // the first error of the restore tasks; once it is set, the remaining tasks are skipped
+    let result = Mutex::new(Ok(()));
+    let failed = || result.lock().unwrap().is_err();
+    let fail = |err: Box<RusticError>| {
+        let mut current_result = result.lock().unwrap();
+        if current_result.is_ok() {
+            *current_result = Err(err);
+        }
+    };
+
     pool.in_place_scope(|s| {
         for PackInfo {
             pack_id,
@@ -762,18 +840,29 @@ fn restore_contents<S: Open>(
             let p = &p;
 
             if !blobs.is_empty() {
-                // TODO: error handling!
                 s.spawn(move |s1| {
+                    if failed() {
+                        return;
+                    }
                     let read_data = match &from_file {
                         Some((file_idx, offset_file, length_file)) => {
                             // read from existing file
-                            dest.read_at(&filenames[*file_idx], *offset_file, (*length_file).into())
-                                .unwrap()
+                            let path = &filenames[*file_idx];
+                            dest.read_at(path, *offset_file, (*length_file).into())
+                                .map_err(|err| {
+                                    dest_error("Failed to read from the file `{path}`.", path, err)
+                                })
                         }
                         None => {
                             // read needed part of the pack
                             be.read_partial(FileType::Pack, &pack_id, false, offset, length)
-                                .unwrap()
+                        }
+                    };
+                    let read_data = match read_data {
+                        Ok(read_data) => read_data,
+                        Err(err) => {
+                            fail(err);
+                            return;
                         }
                     };
 
@@ -787,31 +876,49 @@ fn restore_contents<S: Open>(
                                 .expect("convert from u32 to usize should not fail!");
                             let end = usize::try_from(bl.offset + bl.length - offset)
                                 .expect("convert from u32 to usize should not fail!");
-                            be.read_encrypted_from_partial(
+                            match be.read_encrypted_from_partial(
                                 &read_data[start..end],
                                 bl.uncompressed_length,
-                            )
-                            .unwrap()
+                            ) {
+                                Ok(data) => data,
+                                Err(err) => {
+                                    fail(err);
+                                    return;
+                                }
+                            }
                         };
-                        let is_sparse = match sparse {
-                            SparseRestore::ByContent => data.iter().all(|&b| b == 0),
-                            SparseRestore::No => false,
-                        };
+                        let is_zero = holes.is_some() && data.iter().all(|&b| b == 0);
 
                         for (file_idx, start) in name_dests {
                             let data = data.clone();
                             s1.spawn(move |_| {
+                                if failed() {
+                                    return;
+                                }
                                 let path = &filenames[file_idx];
                                 // Allocate file if it is not yet allocated
                                 let mut sizes_guard = sizes.lock().unwrap();
                                 let filesize = sizes_guard[file_idx];
                                 if filesize > 0 {
-                                    dest.set_length(path, filesize).unwrap();
+                                    if let Err(err) = dest.set_length(path, filesize) {
+                                        fail(dest_error(
+                                            "Failed to set the length of the file `{path}`.",
+                                            path,
+                                            err,
+                                        ));
+                                        return;
+                                    }
                                     sizes_guard[file_idx] = 0;
                                 }
                                 drop(sizes_guard);
-                                if !is_sparse {
-                                    dest.write_at(path, start, &data).unwrap();
+                                let hole = is_zero && holes.is_some_and(|holes| holes[file_idx]);
+                                if !hole && let Err(err) = dest.write_at(path, start, &data) {
+                                    fail(dest_error(
+                                        "Failed to write to the file `{path}`.",
+                                        path,
+                                        err,
+                                    ));
+                                    return;
                                 }
                                 p.inc(size);
                             });
@@ -824,7 +931,17 @@ fn restore_contents<S: Open>(
 
     p.finish();
 
-    Ok(())
+    result.into_inner().unwrap()
+}
+
+/// Error for a failed operation on `path` in the restore destination
+fn dest_error(
+    guidance: &'static str,
+    path: &Path,
+    err: LocalDestinationErrorKind,
+) -> Box<RusticError> {
+    RusticError::with_source(ErrorKind::InputOutput, guidance, err)
+        .attach_context("path", path.display().to_string())
 }
 
 /// Information about what will be restored.
@@ -840,6 +957,8 @@ pub struct RestorePlan {
     names: Filenames,
     /// The length of the files to restore
     file_lengths: Vec<u64>,
+    /// Whether something stood at each file's path when the restore was planned
+    existed: Vec<bool>,
     /// The restore information
     r: RestoreInfo,
     /// candidates for hardlinks
@@ -951,6 +1070,12 @@ impl RestorePlan {
             }
 
         let file_idx = self.names.len();
+        // A path that cannot be resolved counts as existing, which writes zeros rather than
+        // leaving a hole over whatever is there.
+        let existed = dest
+            .path(&name)
+            .map_or(true, |path| path.symlink_metadata().is_ok());
+        self.existed.push(existed);
         self.names.push(name);
         let mut file_pos = 0;
         let mut has_unmatched = false;

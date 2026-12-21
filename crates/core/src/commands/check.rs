@@ -12,7 +12,7 @@ use bytesize::ByteSize;
 use derive_setters::Setters;
 use displaydoc::Display;
 use itertools::Itertools;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use log::{debug, error, warn};
 use rand::{Rng, prelude::SliceRandom, rng};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -105,7 +105,7 @@ impl ReadSubsetOption {
 
 /// parses n/m including named settings depending on current date
 #[allow(clippy::cast_sign_loss)] // we only use safe casts
-fn parse_n_m(now: &Zoned, n_in: &str, m_in: &str) -> Result<(u32, u32), ParseIntError> {
+fn parse_n_m(now: &ZonedDateTime, n_in: &str, m_in: &str) -> Result<(u32, u32), ParseIntError> {
     let n = match n_in {
         "hourly" => (now.day_of_year() as u32 - 1) * 24 + (now.hour() as u32),
         "daily" => now.day_of_year() as u32 - 1,
@@ -148,7 +148,7 @@ impl FromStr for ReadSubsetOption {
 
             Self::Percentage(percentage)
         } else if let Some((n, m)) = s.split_once('/') {
-            let now = Zoned::now();
+            let now = ZonedDateTime::now();
             let subset = parse_n_m(&now, n, m).map_err(
                 |err|
                     RusticError::with_source(
@@ -298,7 +298,7 @@ pub(crate) fn check_repository<S: Open>(
 
         repo.warm_up_wait(packs.iter().map(|pack| pack.id))?;
 
-        let total_pack_size = packs.iter().map(|pack| u64::from(pack.pack_size())).sum();
+        let total_pack_size: u64 = packs.iter().map(|pack| u64::from(pack.pack_size())).sum();
         let p = repo.progress_bytes("reading pack data...");
         p.set_length(total_pack_size);
 
@@ -390,7 +390,7 @@ fn check_cache_files(
         return Ok(());
     }
 
-    let total_size = files.values().map(|size| u64::from(*size)).sum();
+    let total_size: u64 = files.values().map(|size| u64::from(*size)).sum();
     p.set_length(total_size);
 
     files
@@ -881,7 +881,7 @@ pub enum CheckError {
         offset: u32,
         expected: u32,
     },
-    /// pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.
+    /// pack {id} not referenced in index. Don't wory, this can be a parallel backup job. Will be automatically repaired by 'prune'.
     PackNotReferenced { id: Id },
     /// hot pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.
     HotPackNotReferenced { id: PackId },

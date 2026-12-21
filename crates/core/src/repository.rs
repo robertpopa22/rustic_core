@@ -52,7 +52,9 @@ use crate::{
             snapshots::{RepairSnapshotsOptions, repair_snapshots},
         },
         repoinfo::{IndexInfos, RepoFileInfos},
-        restore::{RestoreOptions, RestorePlan, collect_and_prepare, restore_repository, verify_restore},
+        restore::{
+            RestoreOptions, RestorePlan, collect_and_prepare, restore_repository, verify_restore,
+        },
         rewrite::{RewriteOptions, rewrite_snapshots, rewrite_snapshots_and_trees},
     },
     crypto::aespoly1305::Key,
@@ -117,7 +119,10 @@ pub struct RepositoryOptions {
     /// sees rustic: a non-exclusive lock for every operation and an exclusive lock for the
     /// operations that restic runs exclusively. Locks are refreshed every 5 minutes and
     /// removed at the end; use `unlock` after a crash.
-    #[cfg_attr(feature = "clap", clap(long, global = true, env = "RUSTIC_RESTIC_LOCKS"))]
+    #[cfg_attr(
+        feature = "clap",
+        clap(long, global = true, env = "RUSTIC_RESTIC_LOCKS")
+    )]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::bool::overwrite_false))]
     pub restic_locks: bool,
 

@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf, str::FromStr};
+use std::{fs, path::PathBuf, str::FromStr, sync::Arc};
 
 #[cfg(not(windows))]
 use std::os::unix::fs::MetadataExt;
@@ -9,8 +9,12 @@ use rstest::rstest;
 use tempfile::tempdir;
 
 use rustic_core::{
-    BackupOptions, LocalDestination, LsOptions, RestoreOptions, repofile::SnapshotFile,
+    BackupOptions, ConfigOptions, Credentials, FileType, IndexedFull, KeyOptions, LocalDestination,
+    LsOptions, PathList, ReadBackend, Repository, RepositoryBackends, RepositoryOptions,
+    RestoreOptions, WriteBackend,
+    repofile::{MasterKey, SnapshotFile},
 };
+use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 
 use super::{RepoOpen, TestSource, set_up_repo, tar_gz_testdata};
 
@@ -68,5 +72,144 @@ fn test_restore_preserves_hardlinks(
     restore()?;
     assert_eq!(fs::metadata(&hardlink)?.ino(), linked_meta.ino());
 
+    Ok(())
+}
+
+/// Back up a directory containing `a.txt` with content "hello" as `test`
+fn backup_hello(repo: RepoOpen) -> Result<Repository<impl IndexedFull>> {
+    let src = tempdir()?;
+    fs::write(src.path().join("a.txt"), "hello")?;
+    let repo = repo.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+    let paths = PathList::from_iter(Some(src.path().to_path_buf()));
+    _ = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    Ok(repo.to_indexed()?)
+}
+
+/// Restore `snap_path` into `dir`
+fn restore_into<S: IndexedFull>(
+    repo: &Repository<S>,
+    snap_path: &str,
+    dir: &std::path::Path,
+) -> Result<()> {
+    let node = repo.node_from_snapshot_path(snap_path, |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let dest = LocalDestination::new(dir.to_str().unwrap(), true, !node.is_dir())?;
+    let opts = RestoreOptions::default();
+    let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &opts, ls, &dest)?;
+    Ok(())
+}
+
+#[test]
+fn test_restore_damaged_pack_returns_error() -> Result<()> {
+    let be = Arc::new(InMemoryBackend::new());
+    let backends = RepositoryBackends::new(be.clone(), None);
+    let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?.init(
+        &Credentials::Masterkey(MasterKey::new()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let repo = backup_hello(repo)?;
+
+    // damage the data blob of a.txt, keeping the length of its pack
+    let node = repo.node_from_snapshot_path("latest:test/a.txt", |_| true)?;
+    let entry = repo.get_index_entry(&node.content.unwrap()[0])?;
+    let mut pack = be.read_full(FileType::Pack, &entry.pack)?.to_vec();
+    pack[usize::try_from(entry.location.offset + entry.location.length / 2)?] ^= 0xff;
+    be.remove(FileType::Pack, &entry.pack, false)?;
+    be.write_bytes(FileType::Pack, &entry.pack, false, pack.into())?;
+
+    let restore_dir = tempdir()?;
+    assert!(restore_into(&repo, "latest:test", restore_dir.path()).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn test_restore_over_read_only_file_returns_error(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::fs::{OpenOptions, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = backup_hello(set_up_repo?)?;
+
+    let restore_dir = tempdir()?;
+    let file = restore_dir.path().join("a.txt");
+    fs::write(&file, "old")?;
+    fs::set_permissions(&file, Permissions::from_mode(0o444))?;
+    fs::set_permissions(restore_dir.path(), Permissions::from_mode(0o555))?;
+
+    // e.g. running as root; mode bits are not enforced
+    let writable = OpenOptions::new().write(true).open(&file).is_ok();
+    let res = (!writable).then(|| restore_into(&repo, "latest:test", restore_dir.path()));
+
+    fs::set_permissions(restore_dir.path(), Permissions::from_mode(0o755))?;
+    if let Some(res) = res {
+        assert!(res.is_err());
+    }
+    Ok(())
+}
+
+/// 1 MiB no compressor shrinks, then 24 MiB of zeros: the chunker cuts a run of zeros only at
+/// its 8 MiB limit, so at least two blobs are all zeros, wherever the cut before them falls.
+fn data_then_zeros() -> Vec<u8> {
+    let mut seed: u64 = 1;
+    let mut bytes: Vec<u8> = (0..1 << 20)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()[0]
+        })
+        .collect();
+    bytes.resize(25 << 20, 0);
+    bytes
+}
+
+/// A sparse restore leaves a blob that is all zeros as a hole in a file it creates, and writes
+/// it to a file already at its path, whose old bytes would otherwise stay where the snapshot
+/// has zeros, as restic writes it (rustic-rs/rustic_core#681).
+#[cfg(unix)]
+#[rstest]
+fn test_sparse_restore_writes_zeros_over_an_existing_file(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use rustic_core::SparseRestore;
+
+    let src = tempdir()?;
+    let content = data_then_zeros();
+    fs::write(src.path().join("f"), &content)?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+    let paths = PathList::from_iter(Some(src.path().to_path_buf()));
+    _ = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+
+    let restore = |dir: &std::path::Path| -> Result<()> {
+        let node = repo.node_from_snapshot_path("latest:test", |_| true)?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let dest = LocalDestination::new(dir.to_str().unwrap(), true, false)?;
+        let opts = RestoreOptions::default().sparse(SparseRestore::ByContent);
+        let plan = repo.prepare_restore(&opts, ls.clone(), &dest, false)?;
+        repo.restore(plan, &opts, ls, &dest)?;
+        Ok(())
+    };
+
+    let fresh = tempdir()?;
+    restore(fresh.path())?;
+    let restored = fresh.path().join("f");
+    assert!(fs::read(&restored)? == content);
+    // st_blocks counts 512-byte units
+    assert!(fs::metadata(&restored)?.blocks() * 512 < content.len() as u64 / 2);
+
+    for old_len in [content.len(), content.len() + (1 << 20)] {
+        let over = tempdir()?;
+        fs::write(over.path().join("f"), vec![0xff; old_len])?;
+        restore(over.path())?;
+        assert!(
+            fs::read(over.path().join("f"))? == content,
+            "over {old_len} bytes"
+        );
+    }
     Ok(())
 }

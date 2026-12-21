@@ -98,7 +98,8 @@ impl WriteBackend for HotColdBackend {
         cacheable: bool,
         content: BytesList,
     ) -> RusticResult<()> {
-        if tpe != FileType::Config && tpe != FileType::Lock && (cacheable || tpe != FileType::Pack) {
+        if tpe != FileType::Config && tpe != FileType::Lock && (cacheable || tpe != FileType::Pack)
+        {
             self.be_hot
                 .write_bytes(tpe, id, cacheable, content.clone())?;
         }
