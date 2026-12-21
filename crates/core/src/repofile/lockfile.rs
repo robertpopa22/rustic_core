@@ -108,6 +108,10 @@ const fn current_gid() -> u32 {
     0
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes a reference to the field"
+)]
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
@@ -415,6 +419,7 @@ impl Held {
             }
         );
         state.locks.push((id, lock));
+        drop(state);
         Ok(())
     }
 
@@ -429,13 +434,13 @@ impl Held {
     }
 
     /// Write every held lock again with the current time, then remove the old files, like
-    /// restic's refresh. With `stale`, first make sure that all our lock files still exist,
+    /// restic's refresh. With `check_stale`, first make sure that all our lock files still exist,
     /// and again after writing the new ones (restic `RefreshStaleLock`): if one was removed
     /// in the meantime (`unlock` by another client), our locks are lost.
-    fn refresh(&self, stale: bool) -> RusticResult<()> {
+    fn refresh(&self, check_stale: bool) -> RusticResult<()> {
         let mut state = self.state.lock().map_err(|_| poisoned())?;
         let old: Vec<Id> = state.locks.iter().map(|(id, _)| *id).collect();
-        if stale && !self.exists(&old)? {
+        if check_stale && !self.exists(&old)? {
             return Err(lost());
         }
         let mut new = Vec::new();
@@ -451,7 +456,7 @@ impl Held {
                 }
             }
         }
-        if stale {
+        if check_stale {
             std::thread::sleep(WAIT_BEFORE_LOCK_CHECK);
             if !self.exists(&old)? {
                 state.to_remove.extend(new.into_iter().map(|(id, _)| id));
@@ -463,6 +468,7 @@ impl Held {
         state.locks = new;
         state.refreshed = Timestamp::now();
         self.try_remove(&mut state);
+        drop(state);
         debug!("refreshed locks");
         Ok(())
     }
@@ -480,10 +486,9 @@ impl Held {
     }
 
     fn since_refresh(&self) -> Duration {
-        self.state
-            .lock()
-            .map(|s| Timestamp::now().duration_since(s.refreshed).unsigned_abs())
-            .unwrap_or(Duration::MAX)
+        self.state.lock().map_or(Duration::MAX, |s| {
+            Timestamp::now().duration_since(s.refreshed).unsigned_abs()
+        })
     }
 }
 

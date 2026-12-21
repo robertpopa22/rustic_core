@@ -288,7 +288,7 @@ impl ReadBackend for LocalBackend {
         // lock files must be listed strictly: a lock which cannot be seen cannot protect.
         // Only a missing locks/ (never created by rustic) means "no locks".
         if tpe == FileType::Lock {
-            let entries = match std::fs::read_dir(&path) {
+            let entries = match fs::read_dir(&path) {
                 Ok(entries) => entries,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(err) => {
