@@ -1,14 +1,14 @@
-name: Fork PR checks
+name: Fork PR platform follow-up
 on:
   push:
-    branches: [codex/fork-ci-20261222]
+    branches: [codex/fork-ci-platforms-20261222]
     paths:
       - .github/workflows/fork-pr-checks.yaml
       - .github/fork-pr-ci/**
 permissions:
   contents: read
 concurrency:
-  group: fork-pr-checks-${{ github.ref }}
+  group: fork-pr-platform-follow-up-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   plan:
@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       max-parallel: 12
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [windows-latest, macos-15-intel]
         pr: ${{ fromJSON(needs.plan.outputs.prs) }}
     defaults:
       run:
@@ -100,7 +100,7 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Run workspace tests
-        run: cargo test --locked --workspace --all-targets --all-features
+        run: cargo test --locked --workspace --all-targets --no-fail-fast --all-features
       - name: Build Rust documentation
         if: runner.os == 'Linux'
         run: cargo doc --locked --no-deps --all-features --workspace --examples
