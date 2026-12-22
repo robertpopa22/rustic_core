@@ -86,10 +86,16 @@ jobs:
         run: python ../harness/.github/fork-pr-ci/check.py style --base "$BASE_SHA"
       - name: Check spelling
         if: runner.os == 'Linux'
-        uses: crate-ci/typos@80c8a4945eec0f6d464eaf9e65ed98ef085283d1 # v1.38.1
-        with:
-          files: project
-          config: project/typos.toml
+        run: |
+          tool_dir="$(mktemp -d "$RUNNER_TEMP/typos.XXXXXX")"
+          asset="typos-v1.38.1-x86_64-unknown-linux-musl.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/crate-ci/typos/releases/download/v1.38.1/$asset" \
+            --output "$tool_dir/$asset"
+          printf '%s  %s\n' '7432ad36fe4ef17a7c024b26c23c442ce8341455c7dee2c1efeb09ba69c0fef4' "$tool_dir/$asset" |
+            sha256sum --check
+          tar -xzf "$tool_dir/$asset" -C "$tool_dir" ./typos
+          "$tool_dir/typos"
       - name: Run Clippy
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
