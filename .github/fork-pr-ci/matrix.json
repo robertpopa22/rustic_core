@@ -1,0 +1,32 @@
+[
+  {
+    "name": "Core #724",
+    "sha": "79d03d8ad5c683f00d316bd5961c86ff97d8010b",
+    "base": "7e6abbb99add82cdbcee38d3811b911729efeb97",
+    "core_sha": ""
+  },
+  {
+    "name": "Core #725",
+    "sha": "80c58e04d7bab2e2c9511195f3d78c7c8745331b",
+    "base": "7e6abbb99add82cdbcee38d3811b911729efeb97",
+    "core_sha": ""
+  },
+  {
+    "name": "Core #726",
+    "sha": "e130d0dd96fd827e20f8c32eb7cb386f669a0e4e",
+    "base": "7e6abbb99add82cdbcee38d3811b911729efeb97",
+    "core_sha": ""
+  },
+  {
+    "name": "Core #727",
+    "sha": "c0d81a96f9439e99d9285e073266985d8bcf239b",
+    "base": "7e6abbb99add82cdbcee38d3811b911729efeb97",
+    "core_sha": ""
+  },
+  {
+    "name": "Core #728",
+    "sha": "7f9855090ab40495bfceba34e1321b8287d321d7",
+    "base": "7e6abbb99add82cdbcee38d3811b911729efeb97",
+    "core_sha": ""
+  }
+]

@@ -1,0 +1,100 @@
+name: Fork PR checks
+on:
+  push:
+    branches: [codex/fork-ci-20261222]
+    paths:
+      - .github/workflows/fork-pr-checks.yaml
+      - .github/fork-pr-ci/**
+permissions:
+  contents: read
+concurrency:
+  group: fork-pr-checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  plan:
+    name: Read pinned PR revisions
+    runs-on: ubuntu-latest
+    outputs:
+      prs: ${{ steps.matrix.outputs.prs }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - id: matrix
+        run: |
+          echo "prs=$(jq -c . .github/fork-pr-ci/matrix.json)" >> "$GITHUB_OUTPUT"
+  checks:
+    name: ${{ matrix.pr.name }} / ${{ matrix.os }}
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        pr: ${{ fromJSON(needs.plan.outputs.prs) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: project
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      INSTA_UPDATE: "no"
+      PR_SHA: ${{ matrix.pr.sha }}
+      BASE_SHA: ${{ matrix.pr.base }}
+      CORE_SHA: ${{ matrix.pr.core_sha }}
+    steps:
+      - name: Checkout CI configuration
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          path: harness
+          persist-credentials: false
+      - name: Checkout PR commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          ref: ${{ matrix.pr.sha }}
+          path: project
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify source revisions
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" HEAD
+          printf 'PR commit %s\n' "$PR_SHA"
+          if [[ -n "$CORE_SHA" ]]; then
+            test "$(git -C ../paired-core rev-parse HEAD)" = "$CORE_SHA"
+            printf 'Paired Core commit %s\n' "$CORE_SHA"
+          fi
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Add Git shell for Windows fixtures
+        if: runner.os == 'Windows'
+        run: |
+          shell_dir="$(cygpath -aw "$(dirname "$(command -v sh)")")"
+          printf '%s\n' "$shell_dir" >> "$GITHUB_PATH"
+      - name: Check Rust formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Check Markdown and TOML formatting
+        if: runner.os == 'Linux'
+        run: python ../harness/.github/fork-pr-ci/check.py style --base "$BASE_SHA"
+      - name: Check spelling
+        if: runner.os == 'Linux'
+        uses: crate-ci/typos@80c8a4945eec0f6d464eaf9e65ed98ef085283d1 # v1.38.1
+        with:
+          files: project
+          config: project/typos.toml
+      - name: Run Clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --locked --workspace --all-targets --all-features
+      - name: Build Rust documentation
+        if: runner.os == 'Linux'
+        run: cargo doc --locked --no-deps --all-features --workspace --examples
