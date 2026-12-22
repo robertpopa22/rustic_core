@@ -1,0 +1,52 @@
+name: Fork Core warm-up timing
+on:
+  push:
+    branches: [codex/fork-ci-platforms-20261222]
+    paths:
+      - .github/workflows/fork-core-timing.yaml
+permissions:
+  contents: read
+jobs:
+  timing:
+    name: Compare isolated warm-up timing on macOS Intel
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b3b07ba8b418998c39fb20f53e8b695cdcc8de1b # v1
+        with:
+          toolchain: stable
+      - name: Run existing timing fixture in isolation
+        shell: bash
+        run: |
+          failed=0
+          while IFS='|' read -r label sha; do
+            git checkout --detach "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            printf '\n::group::%s (%s)\n' "$label" "$sha"
+            if cargo test --locked -p rustic_core --all-features --test warm_up \
+              test_warm_up_parallel_singular_mode -- --test-threads=1 --nocapture; then
+              printf '| %s | Passed |\n' "$label" >> "$RUNNER_TEMP/timing-results"
+            else
+              printf '| %s | Failed |\n' "$label" >> "$RUNNER_TEMP/timing-results"
+              failed=1
+            fi
+            printf '::endgroup::\n'
+          done <<'REVISIONS'
+          upstream baseline|7e6abbb99add82cdbcee38d3811b911729efeb97
+          Core #726|e130d0dd96fd827e20f8c32eb7cb386f669a0e4e
+          Core #727|c0d81a96f9439e99d9285e073266985d8bcf239b
+          Core #728|7f9855090ab40495bfceba34e1321b8287d321d7
+          REVISIONS
+          {
+            printf '| Revision | Isolated test |\n| --- | --- |\n'
+            cat "$RUNNER_TEMP/timing-results"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
